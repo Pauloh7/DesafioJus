@@ -1,369 +1,441 @@
+import asyncio
 import logging
 import re
-import asyncio
-import httpx
 from datetime import datetime
+
 from bs4 import BeautifulSoup as bs
+from bs4 import Tag
+from curl_cffi.requests import AsyncSession
+from curl_cffi.requests.exceptions import RequestException
 from tenacity import (
     retry,
+    retry_if_exception_type,
     wait_fixed,
     stop_after_attempt,
 )
-from util import (
+
+from crawler_jus.processo import Processo
+from crawler_jus.util import (
+    extract_tribunal,
+    formatar_npu,
     remove_blank_space,
     remove_special_characters,
-    extract_tribunal,
 )
-from processo import *
-from curl_cffi.requests import AsyncSession
 
 
 logger = logging.getLogger()
 
+TRIBUNAIS = {
+    "02": "https://www2.tjal.jus.br",
+    "06": "https://esaj.tjce.jus.br",
+}
+"""Raiz do e-SAJ de cada tribunal, pelo código do tribunal no número do processo (TR)."""
+
+MENSAGEM_NAO_ENCONTRADO = "Não existem informações disponíveis para os parâmetros informados."
+"""Mensagem do e-SAJ para processo inexistente, a mesma no 1º e no 2º grau (TJCE, 20/12/2026)."""
+
+MENSAGEM_CONSULTA_SIMULTANEA = "Foram identificadas multiplas consultas simultâneas."
+"""Mensagem do e-SAJ quando a mesma sessão faz duas consultas ao mesmo tempo (TJCE, 20/12/2026)."""
+
+MENSAGEM_SEM_MOVIMENTACOES = "Não há Movimentações para este processo."
+"""Texto da tabela de movimentações quando o processo não tem nenhuma."""
+
+CLASSES_MOVIMENTACAO = (
+    ("dataMovimentacao", "descricaoMovimentacao"),
+    ("dataMovimentacaoProcesso", "descricaoMovimentacaoProcesso"),
+)
+"""Classes das células de data e descrição: 1º grau (cpopg) e 2º grau (cposg5)."""
+
+
+class ConsultaNaoReconhecida(Exception):
+    """O e-SAJ respondeu uma página que não é nem o processo nem a mensagem de inexistente."""
+
+
+class ConsultaSimultanea(Exception):
+    """O e-SAJ recusou a consulta por haver outra em andamento na mesma sessão."""
+
+
+ERROS_PARA_REPETIR = (RequestException, ConsultaSimultanea)
+"""Falhas passageiras: a consulta é repetida, as demais vão direto para quem chamou."""
+
+
+def _mensagem_retorno(pagina: bs) -> str | None:
+    """Lê a mensagem de retorno do e-SAJ, se a página tiver uma.
+
+    Args:
+        pagina (bs): Página do e-SAJ.
+
+    Returns:
+        str | None: Texto da mensagem, sem espaços sobrando.
+    """
+
+    mensagem = pagina.find("td", id="mensagemRetorno")
+    return remove_blank_space(mensagem.get_text(" ")) if mensagem else None
+
+
+def _processo_inexistente(pagina: bs) -> bool:
+    """Diz se a página é a resposta do e-SAJ para processo inexistente.
+
+    Só a mensagem exata de inexistente conta. Outra mensagem (por exemplo, "Não foi
+    possível validar o seu acesso a esse recurso") é erro, não ausência do processo.
+
+    Args:
+        pagina (bs): Página do e-SAJ.
+
+    Returns:
+        bool: True para a mensagem de inexistente, False se não há mensagem.
+
+    Raises:
+        ConsultaSimultanea: O e-SAJ recusou por haver outra consulta em andamento.
+        ConsultaNaoReconhecida: A página trouxe outra mensagem.
+    """
+
+    mensagem = _mensagem_retorno(pagina)
+    if mensagem is None:
+        return False
+    if mensagem == MENSAGEM_NAO_ENCONTRADO:
+        return True
+    if mensagem == MENSAGEM_CONSULTA_SIMULTANEA:
+        raise ConsultaSimultanea(mensagem)
+    raise ConsultaNaoReconhecida(f"mensagem do e-SAJ: {mensagem}")
+
+
+def _texto(celula: Tag | None) -> str:
+    """Texto de uma célula sem espaços sobrando, ou vazio se ela não existe.
+
+    Args:
+        celula (Tag | None): Elemento da página.
+
+    Returns:
+        str: O texto.
+    """
+
+    return celula.get_text(strip=True) if celula is not None else ""
+
+
+def _classe(pagina: bs) -> str | None:
+    """Lê a classe do processo.
+
+    No processo principal ela está em ``classeProcesso``. Num incidente do 2º grau
+    (por exemplo, embargos de declaração) a página não tem esse campo: a classe vem no
+    cabeçalho "Recurso", seguida do número do processo entre parênteses.
+
+    Args:
+        pagina (bs): Página do processo.
+
+    Returns:
+        str | None: A classe, ou None se a página não tem nenhum dos dois.
+    """
+
+    classe = pagina.find(id="classeProcesso")
+    if classe is not None:
+        return classe.get_text(strip=True)
+    for rotulo in pagina.find_all("span", class_="unj-label"):
+        if rotulo.get_text(strip=True) != "Recurso":
+            continue
+        cabecalho = rotulo.find_next("span", class_="unj-larger")
+        if cabecalho is not None:
+            return re.sub(r"\s*\([\d.\-]+\)$", "", remove_blank_space(cabecalho.get_text(" ")))
+    return None
+
 
 class Crawler:
     """
-    Robo que extrai dados do site TJAL(Tribunal de Justiça do Estado de Alagoas)
+    Robo que extrai dados de processos do e-SAJ do TJAL e do TJCE, no 1º e no 2º grau.
 
     Attributes:
-        timeout (int): Padrao de timeout para tentativas de conexao
-        urlconsutla (str): Url de consulta de processos de alagoas primeira instancia
-
+        client (AsyncSession): Sessão HTTP compartilhada entre as consultas.
     """
 
-    def __init__(self):
-        self.timeout = httpx.Timeout(30.0)
+    def __init__(self) -> None:
+        """Abre a sessão HTTP."""
+
         self.client = AsyncSession(
             impersonate="chrome120",
             timeout=30,
-            verify=False,
             headers={
-                "User-Agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/120.0 Safari/537.36"
-                ),
                 "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                 "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8",
-                "Connection": "keep-alive",
-                "Upgrade-Insecure-Requests": "1",
             },
         )
-        # ===== TJAL =====
-        self.urlconsulta_AL_primeiro_grau = "https://www2.tjal.jus.br/cpopg/show.do"
-        self.urlconsulta_AL_segundo_grau_1 = "https://www2.tjal.jus.br/cposg5/search.do"
-        self.urlconsulta_AL_segundo_grau_2 = "https://www2.tjal.jus.br/cposg5/show.do"
 
-        # ===== TJCE =====
-        self.urlconsulta_CE_open = "https://esaj.tjce.jus.br/cpopg/open.do"
-        self.urlconsulta_CE_primeiro_grau = "https://esaj.tjce.jus.br/cpopg/show.do"
+    async def aclose(self) -> None:
+        """Fecha a sessão HTTP."""
 
-        self.urlconsulta_CE_segundo_grau_1 = "https://esaj.tjce.jus.br/cposg5/search.do"
-        self.urlconsulta_CE_segundo_grau_2 = "https://esaj.tjce.jus.br/cposg5/show.do"
+        await self.client.close()
 
-    async def aclose(self):
-        await self.client.aclose()
-    
-    def get_codigo_segunda_instancia(self, pagina_segundo_grau: bs) -> str:
-        codigo_processo = pagina_segundo_grau.find(
-            "input", id="processoSelecionado"
-        ).get("value")
+    async def _pagina(self, url: str, params: dict[str, str] | None = None) -> bs:
+        """Baixa uma página e falha em status HTTP de erro.
 
-        return codigo_processo
+        Args:
+            url (str): Endereço.
+            params (dict[str, str] | None): Parâmetros da query string.
 
-    @retry(wait=wait_fixed(1), stop=stop_after_attempt(5), reraise=True)
-    async def send_request_primeiro_grau(self, npu: str, tribunal: str) -> Processo:
-        grau = "1"
-        if tribunal == "02":
-            pagina_primeiro_grau = await self.client.get(
-                self.urlconsulta_AL_primeiro_grau,
-                params={"processo.numero": npu},
-            )
-            pagina_primeiro_grau.raise_for_status()
-            soup_pagina_primeiro_grau = bs(
-                pagina_primeiro_grau.text, features="html.parser"
-            )
+        Returns:
+            bs: A página.
+        """
 
-            if soup_pagina_primeiro_grau("td", id="mensagemRetorno"):
-                soup_pagina_primeiro_grau = None
+        resposta = await self.client.get(url, params=params)
+        resposta.raise_for_status()
+        return bs(resposta.text, features="html.parser")
 
-            primeiro_grau_processo_info = self.extract_processo_info(
-                soup_pagina_primeiro_grau, npu, grau
-            )
+    @staticmethod
+    def _raiz(tribunal: str) -> str:
+        """Raiz do e-SAJ do tribunal.
 
-        elif tribunal == "06":
-            pagina_primeiro_grau = await self.client.get(
-                self.urlconsulta_CE_primeiro_grau,
-                params={"processo.numero": npu},
-            )
-            pagina_primeiro_grau.raise_for_status()
-            soup_pagina_primeiro_grau = bs(
-                pagina_primeiro_grau.text, features="html.parser"
-            )
-            if soup_pagina_primeiro_grau("td", id="mensagemRetorno"):
-                soup_pagina_primeiro_grau = None
+        Args:
+            tribunal (str): Código do tribunal no número do processo.
 
-            primeiro_grau_processo_info = self.extract_processo_info(
-                soup_pagina_primeiro_grau, npu, grau
-            )
+        Returns:
+            str: URL raiz.
 
-        return primeiro_grau_processo_info
+        Raises:
+            ValueError: Tribunal não atendido.
+        """
 
-    @retry(wait=wait_fixed(1), stop=stop_after_attempt(5), reraise=True)
-    async def send_request_segundo_grau(self, npu: str, tribunal: str) -> Processo:
-        grau = "2"
-        if tribunal == "02":
-            pagina_segundo_grau = await self.client.get(
-                self.urlconsulta_AL_segundo_grau_1,
-                params={
-                    "paginaConsulta": "0",
-                    "cbPesquisa": "NUMPROC",
-                    "dePesquisaNuUnificado": "UNIFICADO",
-                    "dePesquisa": npu,
-                },
-            )
-            pagina_segundo_grau.raise_for_status()
-            soup_pagina_segundo_grau = bs(
-                pagina_segundo_grau.text, features="html.parser"
-            )
-            if soup_pagina_segundo_grau.find("td", id="mensagemRetorno"):
-                soup_pagina_segundo_grau = None
-            elif soup_pagina_segundo_grau.find("input", id="processoSelecionado"):
-                codigo = self.get_codigo_segunda_instancia(soup_pagina_segundo_grau)
-                pagina_segundo_grau = await self.client.get(
-                self.urlconsulta_AL_segundo_grau_1,
-                params={
-                    "paginaConsulta": "0",
-                    "cbPesquisa": "NUMPROC",
-                    "dePesquisaNuUnificado": "UNIFICADO",
-                    "dePesquisa": codigo,
-                },
-                )
-                pagina_segundo_grau.raise_for_status()
-                soup_pagina_segundo_grau = bs(
-                    pagina_segundo_grau.text, features="html.parser"
-                )
-        elif tribunal == "06":
-            pagina_segundo_grau = await self.client.get(
-                self.urlconsulta_CE_segundo_grau_1,
-                params={
-                    "paginaConsulta": "0",
-                    "cbPesquisa": "NUMPROC",
-                    "dePesquisaNuUnificado": "UNIFICADO",
-                    "dePesquisa": npu,
-                },
-            )
-            pagina_segundo_grau.raise_for_status()
-            
-            soup_pagina_segundo_grau = bs(
-                pagina_segundo_grau.text, features="html.parser"
-            )
-            if soup_pagina_segundo_grau.find("td", id="mensagemRetorno"):
-                soup_pagina_segundo_grau = None
-            elif soup_pagina_segundo_grau.find("input", id="processoSelecionado"):
-                codigo = self.get_codigo_segunda_instancia(soup_pagina_segundo_grau)
-                pagina_segundo_grau = await self.client.get(
-                    self.urlconsulta_CE_segundo_grau_2,
-                    params={"processo.codigo": codigo},
-                )
-                pagina_segundo_grau.raise_for_status()
-                
-                soup_pagina_segundo_grau = bs(
-                    pagina_segundo_grau.text, features="html.parser"
-                )
+        if tribunal not in TRIBUNAIS:
+            raise ValueError(f"tribunal {tribunal} não atendido")
+        return TRIBUNAIS[tribunal]
 
-        segundo_grau_processo_info = self.extract_processo_info(
-            soup_pagina_segundo_grau, npu, grau
+    @retry(
+        retry=retry_if_exception_type(ERROS_PARA_REPETIR),
+        wait=wait_fixed(3),
+        stop=stop_after_attempt(4),
+        reraise=True,
+    )
+    async def send_request_primeiro_grau(self, npu: str, tribunal: str) -> Processo | None:
+        """Consulta o processo no 1º grau.
+
+        Segue o caminho da tela de consulta: abre ``open.do`` e busca em ``search.do``,
+        que redireciona para a página do processo. Chamar ``show.do`` direto com o
+        número devolve "Não foi possível validar o seu acesso a esse recurso".
+
+        Args:
+            npu (str): Número do processo, só com dígitos.
+            tribunal (str): Código do tribunal.
+
+        Returns:
+            Processo | None: O processo, ou None se o e-SAJ disse que ele não existe.
+        """
+
+        raiz = self._raiz(tribunal)
+        numero = formatar_npu(npu)
+        await self._pagina(f"{raiz}/cpopg/open.do")
+        pagina = await self._pagina(
+            f"{raiz}/cpopg/search.do",
+            params={
+                "conversationId": "",
+                "cbPesquisa": "NUMPROC",
+                "numeroDigitoAnoUnificado": numero[:15],
+                "foroNumeroUnificado": npu[16:],
+                "dadosConsulta.valorConsultaNuUnificado": numero,
+                "dadosConsulta.valorConsulta": "",
+                "dadosConsulta.tipoNuProcesso": "UNIFICADO",
+            },
         )
+        if _processo_inexistente(pagina):
+            return None
+        return self.extract_processo_info(pagina, npu, "1")
 
-        return segundo_grau_processo_info
+    @retry(
+        retry=retry_if_exception_type(ERROS_PARA_REPETIR),
+        wait=wait_fixed(3),
+        stop=stop_after_attempt(4),
+        reraise=True,
+    )
+    async def send_request_segundo_grau(self, npu: str, tribunal: str) -> list[Processo]:
+        """Consulta o processo no 2º grau.
 
-    def extract_partes(self, pagina: bs) -> list[str, str, list]:
-        """"""
-        tipo_parte = "NAO_INFORMADO"
-        nome_parte = "NAO_INFORMADO"
-        if pagina.find("table", {"id": "tableTodasPartes"}):
-            span_list = [
-                tr.find_all("td")
-                for tr in pagina.find("table", {"id": "tableTodasPartes"}).find_all(
-                    "tr"
-                )
-            ]
-        else:
-            span_list = [
-                tr.find_all("td")
-                for tr in pagina.find(
-                    "table", {"id": "tablePartesPrincipais"}
-                ).find_all("tr")
-            ]
+        Quando o número tem mais de um processo no 2º grau (o recurso e, por exemplo,
+        embargos de declaração), a busca lista todos, cada um com seu código interno
+        (``processoSelecionado``), e cada página sai de ``show.do``. Com um só, a busca
+        já abre a página dele.
+
+        Args:
+            npu (str): Número do processo, só com dígitos.
+            tribunal (str): Código do tribunal.
+
+        Returns:
+            list[Processo]: Os processos do 2º grau; vazia se o e-SAJ disse que não há nenhum.
+
+        Raises:
+            ConsultaNaoReconhecida: A busca não trouxe nem processo nem a mensagem de inexistente.
+        """
+
+        raiz = self._raiz(tribunal)
+        pagina = await self._pagina(
+            f"{raiz}/cposg5/search.do",
+            params={
+                "paginaConsulta": "0",
+                "cbPesquisa": "NUMPROC",
+                "dePesquisaNuUnificado": "UNIFICADO",
+                "dePesquisa": npu,
+            },
+        )
+        if _processo_inexistente(pagina):
+            return []
+
+        codigos = [i.get("value") for i in pagina.find_all("input", id="processoSelecionado")]
+        if not codigos:
+            return [self.extract_processo_info(pagina, npu, "2")]
+        if not all(codigos):
+            raise ConsultaNaoReconhecida("processo do 2º grau sem código na lista da busca")
+
+        processos = []
+        for codigo in codigos:
+            detalhe = await self._pagina(f"{raiz}/cposg5/show.do", params={"processo.codigo": codigo})
+            processos.append(self.extract_processo_info(detalhe, npu, "2"))
+        return processos
+
+    def extract_partes(self, pagina: bs) -> list[list]:
+        """Lê as partes e seus advogados.
+
+        Usa a tabela com todas as partes quando ela existe; senão, a das principais.
+
+        Args:
+            pagina (bs): Página do processo.
+
+        Returns:
+            list[list]: ``[tipo, nome, [advogados]]`` por parte.
+
+        Raises:
+            ConsultaNaoReconhecida: A página não tem tabela de partes ou ela veio vazia.
+        """
+
+        tabela = pagina.find("table", {"id": "tableTodasPartes"}) or pagina.find(
+            "table", {"id": "tablePartesPrincipais"}
+        )
+        if tabela is None:
+            raise ConsultaNaoReconhecida("página sem tabela de partes")
+
         partes_list = []
-        for td in span_list:
-            lista_advogados = []
+        for tr in tabela.find_all("tr"):
+            td = tr.find_all("td")
             if len(td) == 0:
                 continue
-            if len(td) == 2 and not "ADVOGAD" in remove_special_characters(td[0].text):
-                tipo_parte = remove_special_characters(td[0].text)
-                nome_parte = remove_special_characters(td[1].next)
-                if len(td[1].find_all("span")) >= 1:
-                    for advs in td[1].find_all("span"):
-                        lista_advogados.append(
-                            "Advogado(a): "
-                            + remove_special_characters(advs.next_sibling)
-                        )
-            else:
-                lista_advogados.append(
-                    "Advogado(a): " + remove_special_characters(td[1].text)
-                )
-
+            if len(td) != 2:
+                raise ConsultaNaoReconhecida(f"linha de partes com {len(td)} células")
+            tipo_parte = remove_special_characters(td[0].get_text(" ", strip=True))
+            nome_parte = remove_special_characters(str(td[1].next))
+            lista_advogados = [
+                "Advogado(a): " + remove_special_characters(str(span.next_sibling))
+                for span in td[1].find_all("span")
+            ]
             partes_list.append([tipo_parte, nome_parte, lista_advogados])
+
+        if not partes_list:
+            raise ConsultaNaoReconhecida("tabela de partes sem nenhuma parte")
         return partes_list
 
-    def extract_movimentos(self, pagina: bs) -> list[str, str]:
-        """"""
+    def extract_movimentos(self, pagina: bs) -> list[list]:
+        """Lê todas as movimentações do processo.
+
+        Lê as linhas de ``tabelaTodasMovimentacoes`` com as classes do 1º ou do 2º grau.
+        A lista só sai vazia com a mensagem de que o processo não tem movimentações;
+        uma linha que não dá para ler é erro, para não devolver uma lista incompleta.
+
+        Args:
+            pagina (bs): Página do processo.
+
+        Returns:
+            list[list]: ``[data, descrição]`` por movimentação, na ordem da página.
+
+        Raises:
+            ConsultaNaoReconhecida: Tabela ausente sem a mensagem, ou linha fora do formato.
+        """
+
+        tabela = pagina.find("tbody", {"id": "tabelaTodasMovimentacoes"})
+        if tabela is None:
+            textos = {remove_blank_space(t) for t in pagina.find_all(string=True)}
+            if MENSAGEM_SEM_MOVIMENTACOES in textos:
+                return []
+            raise ConsultaNaoReconhecida("página sem tabela de movimentações")
+
         movimentos = []
-        movimentacao = pagina.find(
-            "h2", string=re.compile(".*Movimentações.*", re.IGNORECASE)
-        )
-        if movimentacao:
-            movimentacao = movimentacao.find_parent("div")
-            if movimentacao:
-                movimentacao = movimentacao.find_next_sibling("table")
-                if (
-                    remove_blank_space(movimentacao.text)
-                    == "Não há Movimentações para este processo."
-                ):
-                    movimentacao = []
-                    return movimentacao
-                else:
-                    try:
-                        lista_movimentos = pagina.find(
-                            "tbody", {"id": "tabelaTodasMovimentacoes"}
-                        ).find_all("tr", {"class": "containerMovimentacao"})
-                        for linha in lista_movimentos:
-                            data = datetime.strptime(
-                                remove_blank_space(
-                                    linha.find(
-                                        "td", attrs={"class": "dataMovimentacao"}
-                                    ).text
-                                ),
-                                "%d/%m/%Y",
-                            )
-                            movimento = linha.find(
-                                "td", {"class": "descricaoMovimentacao"}
-                            )
+        linhas = tabela.find_all("tr")
+        for linha in linhas:
+            celulas = next(
+                (
+                    (linha.find("td", class_=data), linha.find("td", class_=descricao))
+                    for data, descricao in CLASSES_MOVIMENTACAO
+                    if linha.find("td", class_=data) is not None
+                ),
+                (None, None),
+            )
+            celula_data, celula_descricao = celulas
+            if celula_data is None or celula_descricao is None:
+                if remove_blank_space(linha.get_text(" ")) == MENSAGEM_SEM_MOVIMENTACOES and len(linhas) == 1:
+                    return []
+                raise ConsultaNaoReconhecida("linha de movimentação fora do formato")
 
-                            if movimento.find("a"):
-                                tipo_movimento = remove_special_characters(
-                                    movimento.find("a").text
-                                )
-                            else:
-                                tipo_movimento = remove_special_characters(
-                                    movimento.next
-                                )
-                            texto_movimento = remove_special_characters(
-                                linha.find("span").text
-                            )
-                            if texto_movimento:
-                                movimento_completo = (
-                                    tipo_movimento + " " + texto_movimento
-                                )
-                            else:
-                                movimento_completo = tipo_movimento
-                            movimentos.append([data, movimento_completo])
-                    except Exception as exc:
-                        logger.exception(exc)
-                        movimentos = None
-                        raise
+            data = datetime.strptime(remove_blank_space(celula_data.get_text(" ")), "%d/%m/%Y")
+            link = celula_descricao.find("a")
+            tipo_movimento = remove_blank_space(
+                link.get_text(" ") if link else str(celula_descricao.contents[0])
+            )
+            detalhe = celula_descricao.find("span")
+            texto_movimento = remove_blank_space(detalhe.get_text(" ")) if detalhe else ""
+            movimento_completo = f"{tipo_movimento} {texto_movimento}".strip()
+            if not movimento_completo:
+                raise ConsultaNaoReconhecida("movimentação sem descrição")
+            movimentos.append([data, movimento_completo])
 
+        if not movimentos:
+            raise ConsultaNaoReconhecida("tabela de movimentações sem linhas")
         return movimentos
 
-    def extract_processo_info(self, pagina: bs, npu: str, grau: str) -> dict:
-        # TODO arrumar scraping de movimentos do segundo grau SAJ mudou
-        """ """
-        if pagina is None:
-            return None
-        try:
-            if grau == "1":
-                classe = pagina.find("span", {"id": "classeProcesso"}).get_text(
-                    strip=True
-                )
-                assunto = pagina.find("span", {"id": "assuntoProcesso"}).get_text(
-                    strip=True
-                )
-            else:
-                classe = pagina.find("div", {"id": "classeProcesso"}).get_text(
-                    strip=True
-                )
-                assunto = pagina.find("div", {"id": "assuntoProcesso"}).get_text(
-                    strip=True
-                )
-            area = pagina.find("div", {"id": "areaProcesso"}).get_text(strip=True)
-            if pagina.find("div", {"id": "dataHoraDistribuicaoProcesso"}) is not None:
-                data_distribuicao = pagina.find(
-                    "div", {"id": "dataHoraDistribuicaoProcesso"}
-                ).get_text(strip=True)
-            else:
-                data_distribuicao = ""
-            if pagina.find("span", {"id": "juizProcesso"}) is not None:
-                juiz = pagina.find("span", {"id": "juizProcesso"}).get_text(strip=True)
-            else:
-                juiz = ""
-            if pagina.find("div", {"id": "valorAcaoProcesso"}) is not None:
-                valor_da_acao = (
-                    pagina.find("div", {"id": "valorAcaoProcesso"})
-                    .get_text(strip=True)
-                    .replace(" ", "")
-                )
-            else:
-                valor_da_acao = ""
-            partes_list = self.extract_partes(pagina)
-            movimentos = self.extract_movimentos(pagina)
+    def extract_processo_info(self, pagina: bs, npu: str, grau: str) -> Processo:
+        """Lê os dados do processo da página.
 
-            return Processo(
-                npu,
-                grau,
-                juiz,
-                assunto,
-                classe,
-                area,
-                data_distribuicao,
-                valor_da_acao,
-                partes_list,
-                movimentos,
-            )
-        except Exception as exc:
-            logger.exception(exc)
-            raise
+        Args:
+            pagina (bs): Página do processo.
+            npu (str): Número do processo.
+            grau (str): "1" ou "2".
+
+        Returns:
+            Processo: Os dados lidos.
+
+        O campo ``juiz`` traz o juiz no 1º grau e o relator no 2º.
+
+        Raises:
+            ConsultaNaoReconhecida: A página não tem a classe do processo.
+        """
+
+        classe = _classe(pagina)
+        if not classe:
+            raise ConsultaNaoReconhecida(f"página do {grau}º grau sem os dados do processo")
+
+        return Processo(
+            npu,
+            grau,
+            _texto(pagina.find(id="juizProcesso") or pagina.find(id="relatorProcesso")),
+            _texto(pagina.find(id="assuntoProcesso")),
+            classe,
+            _texto(pagina.find(id="areaProcesso")),
+            _texto(pagina.find(id="dataHoraDistribuicaoProcesso")),
+            _texto(pagina.find(id="valorAcaoProcesso")).replace(" ", ""),
+            self.extract_partes(pagina),
+            self.extract_movimentos(pagina),
+        )
 
 
+async def main() -> None:
+    """Consulta um processo do TJCE nos dois graus e imprime o resultado."""
 
-async def main():
     robo = Crawler()
     try:
+        npu = "00703379120088060001"
+        tribunal = extract_tribunal(npu)
 
-        tribunal = extract_tribunal("00703379120088060001")
-
-        primeiro = await robo.send_request_primeiro_grau("00703379120088060001", tribunal)
+        primeiro = await robo.send_request_primeiro_grau(npu, tribunal)
         print(primeiro.__dict__ if primeiro else None)
 
-        segundo = await robo.send_request_segundo_grau("00703379120088060001", tribunal)
-        print(segundo.__dict__ if segundo else None)
+        for segundo in await robo.send_request_segundo_grau(npu, tribunal):
+            print(segundo.__dict__)
 
     finally:
-        await robo.client.close()
+        await robo.aclose()
+
 
 if __name__ == "__main__":
-    asyncio.run(main())        
-
-    # AL-code 07108025520188020001
-    # AL-nocode 08033402420198020000
-    # TJCE - 00703379120088060001
-    # 0805757-08.2023.8.02.0000
-    # 07114332320238020001
-    # tribunal = extract_tribunal("07108025520188020001")
-    # primeiro_grau_info = robo.send_request_primeiro_grau(
-    #     "07108025520188020001", tribunal
-    # )
-    # print(primeiro_grau_info)
-    # segundo_grau_info = robo.send_request_segundo_grau("07108025520188020001", tribunal)
-    # print(segundo_grau_info)
+    asyncio.run(main())
