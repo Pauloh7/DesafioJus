@@ -75,6 +75,10 @@ POST http://127.0.0.1:8000/search_npu/
 python -m pytest tests -v
 ```
 
+## Licença
+
+O código está sob a [licença MIT](LICENSE).
+
 ## Autor
 
 [Paulo Henrique De Souza Gomes](https://www.linkedin.com/in/paulo-henrique-4a849139/)
